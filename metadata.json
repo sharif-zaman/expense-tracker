@@ -1,0 +1,6 @@
+{
+  "name": "Payment Log",
+  "description": "Mobile-first daily expense tracker and monthly budget charts synced directly with your Google Sheet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
