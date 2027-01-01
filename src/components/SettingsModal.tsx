@@ -9,10 +9,12 @@ interface SettingsModalProps {
   userName?: string | null;
   sheetConfig: SelectedSheetConfig;
   hasExtraSideData: boolean;
+  lastSyncedLabel?: string | null;
   categories: string[];
   budgetPrefs: BudgetPreferences;
   onSavePrefs: (prefs: BudgetPreferences) => void;
   onChangeSheet: () => void;
+  onSwitchAccount: () => void;
   onSignOut: () => void;
 }
 
@@ -25,10 +27,12 @@ export function SettingsModal({
   userName,
   sheetConfig,
   hasExtraSideData,
+  lastSyncedLabel,
   categories,
   budgetPrefs,
   onSavePrefs,
   onChangeSheet,
+  onSwitchAccount,
   onSignOut,
 }: SettingsModalProps) {
   const [currency, setCurrency] = useState(budgetPrefs.currencySymbol);
@@ -107,6 +111,7 @@ export function SettingsModal({
                   <div className="text-xs text-[#5A6474] truncate">
                     Tab: {sheetConfig.sheetName}
                     {hasExtraSideData ? ' · Columns E–H preserved' : ''}
+                    {lastSyncedLabel ? ` · Synced ${lastSyncedLabel}` : ''}
                   </div>
                 </div>
               </div>
@@ -232,20 +237,32 @@ export function SettingsModal({
           )}
 
           {/* Account */}
-          <div className="pt-4 border-t border-[#EDF0F5] flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-[#0F172A] truncate">
-                {userName || 'Google account'}
+          <div className="pt-4 border-t border-[#EDF0F5] space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-[#0F172A] truncate">
+                  {userName || 'Google account'}
+                </div>
+                {userEmail && <div className="text-xs text-[#5A6474] truncate">{userEmail}</div>}
               </div>
-              {userEmail && <div className="text-xs text-[#5A6474] truncate">{userEmail}</div>}
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="min-h-[42px] px-3.5 rounded-xl border border-[#E2E7EF] text-sm font-medium text-[#B42318] hover:bg-[#FEF3F2] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+                Sign out
+              </button>
             </div>
             <button
               type="button"
-              onClick={onSignOut}
-              className="min-h-[42px] px-3.5 rounded-xl border border-[#E2E7EF] text-sm font-medium text-[#B42318] hover:bg-[#FEF3F2] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              onClick={() => {
+                onClose();
+                onSwitchAccount();
+              }}
+              className="text-xs font-medium text-[#0F6E56] hover:underline"
             >
-              <LogOut className="w-4 h-4" />
-              Sign out
+              Switch Google account
             </button>
           </div>
 

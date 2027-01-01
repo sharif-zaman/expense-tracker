@@ -23,6 +23,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { SheetPickerModal } from './components/SheetPickerModal';
 import {
   clearAccessToken,
+  getAccessToken,
   googleSignIn,
   initAuth,
   logout,
@@ -54,9 +55,12 @@ import {
   getSuggestedInvoices,
 } from './utils/analytics';
 import {
+  clearCachedSnapshot,
   loadBudgetPrefs,
+  loadCachedSnapshot,
   loadSelectedSheet,
   saveBudgetPrefs,
+  saveCachedSnapshot,
   saveSelectedSheet,
 } from './utils/storage';
 
@@ -79,10 +83,19 @@ function getNextMonthKey(monthKey: string): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function formatLastSynced(ts: number | null): string | null {
+  if (!ts) return null;
+  const diffMin = Math.floor((Date.now() - ts) / 60000);
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
 export default function App() {
   // Auth state
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [needsAuth, setNeedsAuth] = useState(true);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -97,6 +110,8 @@ export default function App() {
   const [nextEmptyRow, setNextEmptyRow] = useState(2);
   const [lastRow, setLastRow] = useState(1);
   const [hasExtraSideData, setHasExtraSideData] = useState(false);
+  const [hasCachedData, setHasCachedData] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
@@ -121,36 +136,64 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const hydrateFromCache = useCallback(
+    (uid: string, config: SelectedSheetConfig | null): boolean => {
+      if (!config) return false;
+      const cached = loadCachedSnapshot(uid, config.spreadsheetId, config.sheetName);
+      if (!cached) {
+        setHasCachedData(false);
+        return false;
+      }
+      setExpenses(cached.expenses);
+      setColumnMapping(cached.columnMapping);
+      setNextEmptyRow(cached.nextEmptyRow);
+      setLastRow(cached.lastRow);
+      setHasExtraSideData(cached.hasExtraSideData);
+      setLastSyncedAt(cached.syncedAt);
+      setHasCachedData(true);
+      return true;
+    },
+    [],
+  );
+
   const handleUnauthorized = useCallback(() => {
     clearAccessToken();
     setToken(null);
-    setNeedsAuth(true);
-    setAuthNotice('Your Google session expired. Sign in again to keep syncing with your sheet.');
+    setAuthNotice('Tap reconnect to refresh your Google Sheets connection.');
   }, []);
 
-  // Auth listener
+  // Auth listener: distinguishes signed-out users vs returning Firebase users whose Sheets token expired.
   useEffect(() => {
+    const savedSheet = loadSelectedSheet();
     const unsubscribe = initAuth(
       (signedInUser, accessToken) => {
         setUser(signedInUser);
         setToken(accessToken);
-        setNeedsAuth(false);
+        hydrateFromCache(signedInUser.uid, savedSheet);
+        setIsCheckingAuth(false);
+      },
+      (returningUser) => {
+        setUser(returningUser);
+        setToken(null);
+        hydrateFromCache(returningUser.uid, savedSheet);
         setIsCheckingAuth(false);
       },
       () => {
         setUser(null);
         setToken(null);
-        setNeedsAuth(true);
+        setHasCachedData(false);
+        setLastSyncedAt(null);
         setIsCheckingAuth(false);
       },
     );
     return unsubscribe;
-  }, []);
+  }, [hydrateFromCache]);
 
   const refreshExpenses = useCallback(
-    async (overrideConfig?: SelectedSheetConfig, overrideToken?: string) => {
-      const activeToken = overrideToken ?? token;
+    async (overrideConfig?: SelectedSheetConfig, overrideToken?: string, overrideUid?: string) => {
+      const activeToken = overrideToken ?? (await getAccessToken()) ?? token;
       const activeSheet = overrideConfig ?? sheetConfig;
+      const activeUid = overrideUid ?? user?.uid;
       if (!activeToken || !activeSheet) return;
 
       setIsLoadingData(true);
@@ -161,11 +204,26 @@ export default function App() {
           activeSheet.spreadsheetId,
           activeSheet.sheetName,
         );
+        const now = Date.now();
         setExpenses(res.expenses);
         setColumnMapping(res.columnMapping);
         setNextEmptyRow(res.nextEmptyRow);
         setLastRow(res.lastRow);
         setHasExtraSideData(res.hasExtraSideData);
+        setLastSyncedAt(now);
+        setHasCachedData(true);
+        if (activeUid) {
+          saveCachedSnapshot(activeUid, {
+            spreadsheetId: activeSheet.spreadsheetId,
+            sheetName: activeSheet.sheetName,
+            expenses: res.expenses,
+            columnMapping: res.columnMapping,
+            nextEmptyRow: res.nextEmptyRow,
+            lastRow: res.lastRow,
+            hasExtraSideData: res.hasExtraSideData,
+            syncedAt: now,
+          });
+        }
       } catch (err) {
         if (err instanceof SheetsApiError && err.status === 401) {
           handleUnauthorized();
@@ -180,30 +238,80 @@ export default function App() {
         setIsLoadingData(false);
       }
     },
-    [token, sheetConfig, handleUnauthorized],
+    [token, sheetConfig, user?.uid, handleUnauthorized],
   );
 
+  // Sync automatically whenever we have a live token & selected sheet.
   useEffect(() => {
-    if (!needsAuth && token && sheetConfig) {
-      void refreshExpenses(sheetConfig, token);
+    if (token && sheetConfig) {
+      void refreshExpenses(sheetConfig, token, user?.uid);
     }
-  }, [needsAuth, token, sheetConfig, refreshExpenses]);
+  }, [token, sheetConfig, user?.uid, refreshExpenses]);
 
-  const handleLogin = async () => {
+  const handleLogin = async (options?: {
+    selectAccount?: boolean;
+  }): Promise<{ user: User; accessToken: string } | null> => {
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn({
+        loginHint: options?.selectAccount ? null : user?.email ?? null,
+        selectAccount: options?.selectAccount ?? false,
+      });
       if (result) {
         setToken(result.accessToken);
         setUser(result.user);
-        setNeedsAuth(false);
+        if (sheetConfig) {
+          hydrateFromCache(result.user.uid, sheetConfig);
+        }
+        return result;
       }
+      return null;
     } catch (err) {
       console.error('Login failed:', err);
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+      const message = 'Sign-in was cancelled or blocked. Please allow pop-ups and try again.';
+      setAuthNotice(message);
+      if (hasCachedData) {
+        showToast(message, 'error');
+      }
+      return null;
     } finally {
       setIsLoggingIn(false);
+    }
+  };
+
+  // On-demand token refresh directly inside user click handlers (prevents pop-up blocking!).
+  const ensureAccessToken = async (): Promise<string | null> => {
+    const fresh = await getAccessToken();
+    if (fresh) return fresh;
+    if (token) return token;
+    const result = await handleLogin({ selectAccount: false });
+    return result?.accessToken ?? null;
+  };
+
+  const handleManualSync = async () => {
+    const activeToken = await ensureAccessToken();
+    if (!activeToken || !sheetConfig) return;
+    await refreshExpenses(sheetConfig, activeToken, user?.uid);
+    showToast('Synced with Google Sheets');
+  };
+
+  const handleOpenSheetPicker = async () => {
+    const activeToken = await ensureAccessToken();
+    if (!activeToken) return;
+    setIsSheetPickerOpen(true);
+  };
+
+  const handleSwitchAccount = async () => {
+    const previousUid = user?.uid;
+    clearAccessToken();
+    setToken(null);
+    const result = await handleLogin({ selectAccount: true });
+    if (result) {
+      if (previousUid && previousUid !== result.user.uid) {
+        clearCachedSnapshot(previousUid);
+      }
+      showToast('Google account updated');
     }
   };
 
@@ -211,11 +319,14 @@ export default function App() {
     setIsSettingsOpen(false);
     setIsSheetPickerOpen(false);
     setEditingRow(null);
+    clearCachedSnapshot(user?.uid);
     await logout();
     setUser(null);
     setToken(null);
     setExpenses([]);
-    setNeedsAuth(true);
+    setHasCachedData(false);
+    setLastSyncedAt(null);
+    setAuthNotice(null);
   };
 
   const handleSelectSheet = (config: SelectedSheetConfig) => {
@@ -223,6 +334,9 @@ export default function App() {
     setSheetConfig(config);
     setIsSheetPickerOpen(false);
     setDataError(null);
+    if (user?.uid) {
+      hydrateFromCache(user.uid, config);
+    }
     showToast(`Connected to ${config.spreadsheetTitle}`);
   };
 
@@ -253,20 +367,24 @@ export default function App() {
   );
 
   const currentMonthKey = getCurrentMonthKey();
+  const lastSyncedLabel = formatLastSynced(lastSyncedAt);
 
-  // CRUD handlers
+  // CRUD handlers (automatically reconnect on-demand if the 1-hour token expired)
   const handleCreateExpense = async (input: ExpenseInput): Promise<boolean> => {
-    if (!token || !sheetConfig) return false;
+    if (!sheetConfig) return false;
+    const activeToken = await ensureAccessToken();
+    if (!activeToken) return false;
+
     try {
       await appendExpense(
-        token,
+        activeToken,
         sheetConfig.spreadsheetId,
         sheetConfig.sheetName,
         input,
         columnMapping,
         nextEmptyRow,
       );
-      await refreshExpenses();
+      await refreshExpenses(sheetConfig, activeToken, user?.uid);
       const entryMonth = getMonthKey(input.date);
       if (entryMonth !== 'Unknown') {
         setSelectedMonth(entryMonth);
@@ -284,7 +402,7 @@ export default function App() {
   };
 
   const requestUpdateExpense = async (input: ExpenseInput): Promise<boolean> => {
-    if (!editingRow || !token || !sheetConfig) return false;
+    if (!editingRow || !sheetConfig) return false;
     const targetRow = editingRow;
 
     setConfirmDialog({
@@ -303,9 +421,11 @@ export default function App() {
       confirmLabel: 'Save changes',
       variant: 'primary',
       onConfirm: async () => {
+        const activeToken = await ensureAccessToken();
+        if (!activeToken) return;
         try {
           await updateExpense(
-            token,
+            activeToken,
             sheetConfig.spreadsheetId,
             sheetConfig.sheetName,
             targetRow.rowNumber,
@@ -313,7 +433,7 @@ export default function App() {
             columnMapping,
           );
           setEditingRow(null);
-          await refreshExpenses();
+          await refreshExpenses(sheetConfig, activeToken, user?.uid);
           showToast(`Updated row ${targetRow.rowNumber}`);
         } catch (err) {
           if (err instanceof SheetsApiError && err.status === 401) {
@@ -329,7 +449,7 @@ export default function App() {
   };
 
   const requestDeleteExpense = (row: ExpenseRow) => {
-    if (!token || !sheetConfig) return;
+    if (!sheetConfig) return;
     setConfirmDialog({
       isOpen: true,
       title: `Delete row ${row.rowNumber}?`,
@@ -343,16 +463,18 @@ export default function App() {
       confirmLabel: 'Delete row',
       variant: 'danger',
       onConfirm: async () => {
+        const activeToken = await ensureAccessToken();
+        if (!activeToken) return;
         try {
           await deleteExpenseRowSafe(
-            token,
+            activeToken,
             sheetConfig.spreadsheetId,
             sheetConfig.sheetName,
             row.rowNumber,
             lastRow,
           );
           setEditingRow(null);
-          await refreshExpenses();
+          await refreshExpenses(sheetConfig, activeToken, user?.uid);
           showToast('Entry deleted');
         } catch (err) {
           if (err instanceof SheetsApiError && err.status === 401) {
@@ -380,13 +502,33 @@ export default function App() {
     );
   }
 
-  if (needsAuth || !token) {
+  // Completely signed out
+  if (!user) {
     return (
-      <GoogleSignInScreen onSignIn={handleLogin} isSigningIn={isLoggingIn} notice={authNotice} />
+      <GoogleSignInScreen
+        onSignIn={() => void handleLogin({ selectAccount: false })}
+        isSigningIn={isLoggingIn}
+        notice={authNotice}
+      />
     );
   }
 
-  if (!sheetConfig) {
+  // Returning Firebase user with no live token AND no cached snapshot yet → streamlined 1-tap reconnect card
+  const canShowWorkspaceFromCache = Boolean(sheetConfig && hasCachedData);
+  if (!token && !canShowWorkspaceFromCache) {
+    return (
+      <GoogleSignInScreen
+        onSignIn={() => void handleLogin({ selectAccount: false })}
+        onSwitchAccount={() => void handleSwitchAccount()}
+        isSigningIn={isLoggingIn}
+        notice={authNotice}
+        returningUserEmail={user.email}
+        returningSheetName={sheetConfig?.spreadsheetTitle}
+      />
+    );
+  }
+
+  if (!sheetConfig && token) {
     return (
       <SheetPickerModal
         accessToken={token}
@@ -396,6 +538,11 @@ export default function App() {
         isInitialSetup
       />
     );
+  }
+
+  // Defensive narrowing
+  if (!sheetConfig) {
+    return null;
   }
 
   const pageTitleMap: Record<ActiveTab, string> = {
@@ -474,13 +621,15 @@ export default function App() {
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
-              onClick={() => void refreshExpenses()}
-              disabled={isLoadingData}
+              onClick={() => void handleManualSync()}
+              disabled={isLoadingData || isLoggingIn}
               aria-label="Sync from Google Sheets"
               className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#5A6474] hover:bg-[#F5F7FA] transition-colors disabled:opacity-50"
             >
               <RefreshCw
-                className={`w-[18px] h-[18px] ${isLoadingData ? 'animate-spin text-[#0F6E56]' : ''}`}
+                className={`w-[18px] h-[18px] ${
+                  isLoadingData || isLoggingIn ? 'animate-spin text-[#0F6E56]' : ''
+                }`}
               />
             </button>
             <button
@@ -497,6 +646,23 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 md:px-6 pt-4 md:pt-7 pb-safe-nav md:pb-12 space-y-5">
+        {/* Quiet Reconnect Bar when showing cached data without an active 1-hour Sheets token */}
+        {!token && hasCachedData && (
+          <div className="bg-white border border-[#E2E7EF] rounded-xl px-4 py-2.5 flex items-center justify-between gap-3">
+            <p className="text-xs sm:text-sm text-[#5A6474] truncate">
+              Showing saved sheet data{lastSyncedLabel ? ` · synced ${lastSyncedLabel}` : ''}
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleManualSync()}
+              disabled={isLoggingIn}
+              className="min-h-[36px] px-3.5 rounded-lg bg-[#E7F3EF] hover:bg-[#D5EBE3] text-[#0F6E56] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              {isLoggingIn ? 'Reconnecting…' : 'Sync now'}
+            </button>
+          </div>
+        )}
+
         {/* Workspace Toolbar: Month Switcher + Sheet Context */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           {activeTab !== 'add' ? (
@@ -534,14 +700,15 @@ export default function App() {
             </div>
           ) : (
             <div className="text-sm text-[#5A6474]">
-              Logging directly to <span className="font-semibold text-[#0F172A]">{sheetConfig.spreadsheetTitle}</span>
+              Logging directly to{' '}
+              <span className="font-semibold text-[#0F172A]">{sheetConfig.spreadsheetTitle}</span>
             </div>
           )}
 
           <div className="hidden md:flex items-center gap-2 text-xs text-[#5A6474]">
             <button
               type="button"
-              onClick={() => setIsSheetPickerOpen(true)}
+              onClick={() => void handleOpenSheetPicker()}
               className="min-h-[38px] px-3 rounded-lg hover:bg-white border border-transparent hover:border-[#E2E7EF] inline-flex items-center gap-1.5 transition-colors"
             >
               <Table2 className="w-3.5 h-3.5 text-[#0F6E56]" aria-hidden="true" />
@@ -551,12 +718,14 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => void refreshExpenses()}
-              disabled={isLoadingData}
+              onClick={() => void handleManualSync()}
+              disabled={isLoadingData || isLoggingIn}
               className="min-h-[38px] px-3 rounded-lg hover:bg-white border border-transparent hover:border-[#E2E7EF] inline-flex items-center gap-1.5 text-[#0F172A] font-medium transition-colors disabled:opacity-50"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${isLoadingData ? 'animate-spin text-[#0F6E56]' : ''}`}
+                className={`w-3.5 h-3.5 ${
+                  isLoadingData || isLoggingIn ? 'animate-spin text-[#0F6E56]' : ''
+                }`}
               />
               Sync
             </button>
@@ -573,14 +742,14 @@ export default function App() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setIsSheetPickerOpen(true)}
+                onClick={() => void handleOpenSheetPicker()}
                 className="min-h-[38px] px-3 rounded-lg border border-[#FECDCA] bg-white text-xs font-semibold text-[#0F172A]"
               >
                 Switch sheet
               </button>
               <button
                 type="button"
-                onClick={() => void refreshExpenses()}
+                onClick={() => void handleManualSync()}
                 className="min-h-[38px] px-3 rounded-lg bg-[#B42318] text-white text-xs font-semibold"
               >
                 Retry
@@ -732,7 +901,7 @@ export default function App() {
       )}
 
       {/* Sheet Picker Modal */}
-      {isSheetPickerOpen && (
+      {isSheetPickerOpen && token && (
         <SheetPickerModal
           accessToken={token}
           currentSelection={sheetConfig}
@@ -747,14 +916,16 @@ export default function App() {
         <SettingsModal
           isOpen={isSettingsOpen}
           onClose={() => setIsSettingsOpen(false)}
-          userEmail={user?.email}
-          userName={user?.displayName}
+          userEmail={user.email}
+          userName={user.displayName}
           sheetConfig={sheetConfig}
           hasExtraSideData={hasExtraSideData}
+          lastSyncedLabel={lastSyncedLabel}
           categories={allCategories}
           budgetPrefs={budgetPrefs}
           onSavePrefs={handleSavePrefs}
-          onChangeSheet={() => setIsSheetPickerOpen(true)}
+          onChangeSheet={() => void handleOpenSheetPicker()}
+          onSwitchAccount={() => void handleSwitchAccount()}
           onSignOut={() => void handleSignOut()}
         />
       )}
